@@ -49,6 +49,78 @@ theorem fixed_close_positive_pnl_debits_exactly :
   native_decide
 
 -- ---------------------------------------------------------------------------
+-- v1.0.19 — close bad-debt absorption (underwater close never reverts)
+--
+-- On-chain surface: `close_position.rs` loss branch (mirrors the
+-- `clear_batch.rs:1057-1110` cascade). When the realized loss exceeds the
+-- trader's (post-release) collateral, the close ABSORBS the bad debt instead
+-- of reverting: collateral pays up to its balance and is credited to
+-- total_assets; the overflow drains bad_debt_reserve; any residual falls
+-- through to LP NAV as smaller available_assets. A close can ALWAYS exit.
+--
+-- This is the Lean companion to the Kani harness
+-- `proof_close_underwater_absorbs_bad_debt`. It proves, over unbounded Nat
+-- and general inputs, the two properties the harness checks on bounded ints:
+--   • SUM/NAV conservation (the LP-NAV pooled-vault invariant), and
+--   • preservation of the `solvent` predicate.
+-- ---------------------------------------------------------------------------
+
+/-- Close bad-debt absorption. Returns
+    `(newCollateral, newTotalAssets, newBadDebtReserve)`. `traderCollateral`
+    is the POST-release collateral (free + any Isolated `collateral_locked`). -/
+def fixedCloseAbsorb
+    (totalAssets badDebtReserve traderCollateral loss : Nat) : Nat × Nat × Nat :=
+  let paid        := min traderCollateral loss
+  let newCollat   := traderCollateral - paid
+  let overflow    := loss - paid
+  let fromReserve := min badDebtReserve overflow
+  let newReserve  := badDebtReserve - fromReserve
+  let newAssets   := totalAssets + paid + fromReserve
+  (newCollat, newAssets, newReserve)
+
+/-- Concrete: $10.50 collateral, settle at -$15, $5 reserve. Collateral drains
+    to 0, the $4.50 overflow is fully paid by the reserve ($0.50 left), and
+    total_assets is made whole for the entire $15. (Mirrors the program test
+    `isolated_close_underwater_absorbs_from_reserve`.) -/
+theorem close_absorb_reserve_covers :
+    fixedCloseAbsorb 1000000000 5000000 10500000 15000000
+      = (0, 1015000000, 500000) := by
+  native_decide
+
+/-- Concrete: same $4.50 gap but only $1 reserve. Reserve drains to 0,
+    total_assets gains collateral ($10.5M) + reserve ($1M) = $11.5M of the
+    $15M loss; the $3.5M residual falls through to LP NAV (not minted).
+    (Mirrors `isolated_close_underwater_residual_falls_through_when_reserve_insufficient`.) -/
+theorem close_absorb_residual_falls_through :
+    fixedCloseAbsorb 1000000000 1000000 10500000 15000000
+      = (0, 1011500000, 0) := by
+  native_decide
+
+/-- SUM/NAV conservation (general, unbounded Nat): the absorb only MOVES value
+    between total_assets + bad_debt_reserve + trader_collateral; the sum is
+    invariant. This is the LP-NAV pooled-vault invariant for the close path. -/
+theorem close_absorb_conserves_sum
+    (totalAssets badDebtReserve traderCollateral loss : Nat) :
+    (fixedCloseAbsorb totalAssets badDebtReserve traderCollateral loss).2.1
+      + (fixedCloseAbsorb totalAssets badDebtReserve traderCollateral loss).2.2
+      + (fixedCloseAbsorb totalAssets badDebtReserve traderCollateral loss).1
+      = totalAssets + badDebtReserve + traderCollateral := by
+  simp only [fixedCloseAbsorb]
+  omega
+
+/-- Solvency preservation (general): if `outstanding_winner_pnl ≤ total_assets
+    + bad_debt_reserve` holds on entry, it still holds after the absorb. -/
+theorem close_absorb_preserves_solvent
+    (totalAssets badDebtReserve traderCollateral outstanding loss : Nat)
+    (h : solvent totalAssets badDebtReserve outstanding) :
+    solvent (fixedCloseAbsorb totalAssets badDebtReserve traderCollateral loss).2.1
+            (fixedCloseAbsorb totalAssets badDebtReserve traderCollateral loss).2.2
+            outstanding := by
+  unfold solvent at h ⊢
+  simp only [fixedCloseAbsorb]
+  omega
+
+-- ---------------------------------------------------------------------------
 -- LP-scaled per-user cap definitions (v0.5.0)
 -- ---------------------------------------------------------------------------
 

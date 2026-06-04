@@ -12,6 +12,26 @@ pretend to cover runtime account authenticity.
 - Positive trader credits must be matched by LP/reserve debits; saturated arithmetic must not create unpaid collateral.
 - v0.5.1-P1c aggregate-budget conservation: `Protocol.aggregate_max_lp_loss == Σ market.worst_case_lp_loss(max_mm_bps, market.price_smoothed)` across all markets. Hot-path counter is mutated at exactly three sites — `upsert_position`, `close_position`, `clear_batch` cascade-zero — each via `Protocol::update_aggregate(delta)`. Drift recovery: permissionless `recompute_aggregate` (disc=23) re-derives the value from the authoritative per-market state. Pre-v0.5.1-P1c Protocol accounts decode the field as 0 (zero-init reserved slot); operator MUST call `recompute_aggregate` once post-deploy to sync. Until then the counter under-counts and the cap is effectively wider — strictly safer (no false rejects) for the upgrade window.
 
+## v1.0.19 `close_position` bad-debt absorption (NEW)
+
+Pre-v1.0.19, `close_position`'s loss branch reverted (`require!(prior_collat >= loss, InsufficientCollateral)` at `close_position.rs:232`, plus the close-fee `checked_sub(close_fee)` at `:280`) whenever the realized loss exceeded collateral — trapping a user in a losing position they could not exit (observed live 2026-06-03 as Custom:16). A close/reduce must ALWAYS be allowed.
+
+v1.0.19 makes the loss branch ABSORB bad debt, mirroring the `clear_batch` cascade (`clear_batch.rs:1057-1110`):
+
+- `paid = min(collateral, loss)`; collateral drains by `paid`; `total_assets += paid`.
+- `overflow = loss − paid`; `from_reserve = min(bad_debt_reserve, overflow)`; reserve drains by `from_reserve`; `total_assets += from_reserve`.
+- residual (`overflow > reserve`) falls through to LP NAV as smaller `available_assets` (surfaced when the symmetric winner closes, via `outstanding_winner_pnl`).
+- the close fee becomes best-effort: `charged_fee = min(collateral, close_fee)`, split across reserve/LP/fees; a clean no-op when collateral is exhausted.
+- the PROFIT-path guard `require!(total_assets >= pnl, InsufficientCollateral)` at `:217` is UNCHANGED (LP must not overpay a winner).
+
+This preserves the Conservation invariant above byte-exactly: `total_assets + bad_debt_reserve + Σ trader.usdc_collateral` is invariant across the absorb — value only moves between the three terms, nothing is minted. Verified:
+
+- Kani `proof_close_underwater_absorbs_bad_debt` — underwater close never reverts, collateral drains to 0, SUM conserved, `solvent` preserved.
+- Lean `close_absorb_conserves_sum` / `close_absorb_preserves_solvent` (general, unbounded Nat) + `close_absorb_reserve_covers` / `close_absorb_residual_falls_through` (concrete).
+- Program model `programs/sour/src/tests/close_position_tests.rs::isolated_close_underwater_*`.
+
+The profit-path overpay guard remains proven by `proof_positive_close_pnl_rejects_when_lp_assets_are_insufficient` + Lean `fixed_close_positive_pnl_rejects_underfunded` (unchanged by v1.0.19).
+
 ## Index Exactness
 
 - `market.long_oi == Σ active long qmax`.

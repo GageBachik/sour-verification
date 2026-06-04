@@ -270,6 +270,72 @@ fn proof_positive_close_pnl_debits_lp_exactly_when_fully_backed() {
     );
 }
 
+/// v1.0.19 — underwater close ABSORBS bad debt instead of reverting.
+///
+/// When the realized loss exceeds the trader's collateral, `apply_close_pnl`
+/// must NOT return Err (the old `checked_sub` revert trapped users in losing
+/// positions — observed live as Custom:16). It drains collateral to 0, pulls
+/// the overflow from `bad_debt_reserve`, and lets any residual fall through to
+/// LP NAV. The strong property proven here is the SUM/NAV conservation that
+/// underpins the LP-NAV pooled-vault invariant: value only MOVES between
+/// `total_assets`, `bad_debt_reserve`, and trader collateral — never minted or
+/// destroyed. Inputs bounded to u32 so the conserved sum fits u64 and the
+/// internal checked_adds cannot overflow (so `is_ok` holds).
+#[kani::proof]
+fn proof_close_underwater_absorbs_bad_debt() {
+    let total_assets_small: u32 = kani::any();
+    let bad_debt_reserve_small: u32 = kani::any();
+    let outstanding_small: u32 = kani::any();
+    let trader_collateral_small: u32 = kani::any();
+    let loss_small: u32 = kani::any();
+
+    let total_assets = total_assets_small as u64;
+    let bad_debt_reserve = bad_debt_reserve_small as u64;
+    let outstanding = outstanding_small as u64;
+    let trader_collateral = trader_collateral_small as u64;
+    let loss = loss_small as u64;
+
+    // Target the underwater case: the loss strictly exceeds collateral, so the
+    // old `checked_sub` would have reverted and trapped the user.
+    kani::assume(loss > trader_collateral);
+    // `outstanding_winner_pnl` is a real liability sum — keep it solvent on entry.
+    kani::assume(outstanding <= total_assets + bad_debt_reserve);
+
+    let final_pnl = -(loss as i64);
+
+    let mut vault = VaultModel {
+        total_assets,
+        total_shares: total_assets,
+        outstanding_winner_pnl: outstanding,
+        bad_debt_reserve,
+    };
+    let before = vault;
+
+    let result = accounting::apply_close_pnl(&mut vault, trader_collateral, 0, final_pnl);
+
+    // 1. Core fix: an underwater close NEVER reverts.
+    assert!(result.is_ok());
+    let next_collateral = result.unwrap();
+
+    // 2. Full drain: underwater ⟹ trader collateral goes to exactly 0.
+    assert_eq!(next_collateral, 0);
+
+    // 3. SUM/NAV conservation (LP-NAV pooled-vault invariant): the quantity
+    //    total_assets + bad_debt_reserve + trader_collateral is INVARIANT
+    //    across the absorb — value is shuffled between the terms, never minted.
+    let sum_before =
+        before.total_assets as u128 + before.bad_debt_reserve as u128 + trader_collateral as u128;
+    let sum_after =
+        vault.total_assets as u128 + vault.bad_debt_reserve as u128 + next_collateral as u128;
+    assert_eq!(sum_before, sum_after);
+
+    // 4. Solvency preserved: outstanding_winner_pnl ≤ total_assets + reserve.
+    assert!(
+        vault.outstanding_winner_pnl as u128
+            <= vault.total_assets as u128 + vault.bad_debt_reserve as u128
+    );
+}
+
 // ---------------------------------------------------------------------------
 // v0.5.1-P1c — aggregate-budget enforcement proofs
 //

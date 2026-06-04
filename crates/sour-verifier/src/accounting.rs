@@ -97,14 +97,30 @@ pub fn apply_close_pnl(
         vault.outstanding_winner_pnl = next_outstanding;
         Ok(next_collateral)
     } else if final_pnl < 0 {
+        // v1.0.19: ABSORB bad debt instead of reverting (mirrors
+        // close_position.rs loss branch / clear_batch.rs:1057-1110). A close
+        // can ALWAYS exit. Collateral pays up to its balance and is credited
+        // to total_assets; the overflow drains bad_debt_reserve; any residual
+        // falls through to LP NAV as smaller available_assets. SUM invariant
+        // holds: value only moves between collateral / reserve / total_assets.
         let loss = (-(final_pnl as i128)) as u64;
-        let next_collateral = trader_collateral
-            .checked_sub(loss)
-            .ok_or(ProgramError::ArithmeticOverflow)?;
+        let paid = trader_collateral.min(loss);
+        let next_collateral = trader_collateral - paid;
         vault.total_assets = vault
             .total_assets
-            .checked_add(loss)
+            .checked_add(paid)
             .ok_or(ProgramError::ArithmeticOverflow)?;
+        let overflow = loss.saturating_sub(paid);
+        if overflow > 0 {
+            let from_reserve = vault.bad_debt_reserve.min(overflow);
+            if from_reserve > 0 {
+                vault.bad_debt_reserve -= from_reserve;
+                vault.total_assets = vault
+                    .total_assets
+                    .checked_add(from_reserve)
+                    .ok_or(ProgramError::ArithmeticOverflow)?;
+            }
+        }
         vault.outstanding_winner_pnl = next_outstanding;
         Ok(next_collateral)
     } else {
